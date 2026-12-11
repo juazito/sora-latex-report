@@ -69,6 +69,250 @@ def _format_dms_latex(coord_obj, is_lon=False):
     return f"{d}$^\\circ$ {m:02d}' {s_str}'' {hem}"
 
 
+def _is_valid_mag(val):
+    """Verifica se uma magnitude é numérica, finita e válida (< 49, padrão SORA)."""
+    if val is None or np.ma.is_masked(val):
+        return False
+    try:
+        v = float(val.value) if hasattr(val, 'value') else float(val)
+    except Exception:
+        return False
+    return np.isfinite(v) and v < 49.0
+
+
+def _gaia_to_V_riello2021(g_mag, bp_rp):
+    """
+    Converte magnitudes Gaia EDR3/DR3 (G, G_BP - G_RP) para a banda Johnson V
+    usando a transformação polinomial de Riello et al. (2021, A&A 649, A3, Tabela C.2):
+        G - V = -0.02704 + 0.01424*x - 0.2156*x^2 + 0.01426*x^3
+    onde x = G_BP - G_RP (válida para -0.5 < x < 5.0, sigma = 0.03017 mag).
+    """
+    g_minus_v = -0.02704 + 0.01424 * bp_rp - 0.2156 * (bp_rp ** 2) + 0.01426 * (bp_rp ** 3)
+    return float(g_mag - g_minus_v)
+
+
+def _gaia_to_Ks_riello2021(g_mag, bp_rp):
+    """
+    Converte magnitudes Gaia EDR3/DR3 (G, G_BP - G_RP) para a banda 2MASS K_s
+    usando a transformação polinomial de Riello et al. (2021, A&A 649, A3, Tabela C.2 / Gaia DR3 Doc. 5.5.1):
+        G - K_s = -0.0981 + 2.089*x - 0.1579*x^2
+    onde x = G_BP - G_RP (válida para -0.5 < x < 2.5, sigma = 0.08553 mag).
+    """
+    g_minus_ks = -0.0981 + 2.089 * bp_rp - 0.1579 * (bp_rp ** 2)
+    return float(g_mag - g_minus_ks)
+
+
+def _kervella2004_theta_mas(mag_opt, mag_k, band='V'):
+    """
+    Calcula o diâmetro angular estelar com escurecimento de limbo (theta_LD, em mas)
+    usando as relações de brilho superficial de Kervella et al. (2004, A&A 426, 297, Tabela 4):
+      - Banda V: log10(theta_LD) = 0.0755 * (V - K) + 0.5170 - 0.2 * K
+      - Banda B: log10(theta_LD) = 0.0535 * (B - K) + 0.5159 - 0.2 * K
+    """
+    if band == 'V':
+        c1, c2 = 0.0755, 0.5170
+    elif band == 'B':
+        c1, c2 = 0.0535, 0.5159
+    else:
+        raise ValueError(f"Unsupported Kervella band: {band}")
+    return float(10.0 ** (c1 * (mag_opt - mag_k) + c2 - 0.2 * mag_k))
+
+
+def _query_2mass_mags(star, radius_arcsec=2.0, timeout=10):
+    """
+    Consulta opcional e segura ao catálogo 2MASS (II/246/out) no VizieR para obter J, H, K_s
+    sem depender do NOMAD. Retorna um dicionário (vazio em caso de falha ou ausência de estrela).
+    """
+    try:
+        from astroquery.vizier import Vizier
+        vquery = Vizier(columns=['RAJ2000', 'DEJ2000', 'Jmag', 'Hmag', 'Kmag'], row_limit=5, timeout=timeout)
+        res = vquery.query_region(star.coord, radius=radius_arcsec * u.arcsec, catalog='II/246/out', cache=False)
+        if not res or len(res) == 0 or len(res[0]) == 0:
+            return {}
+        tbl = res[0]
+        # Seleciona a estrela mais próxima das coordenadas da estrela ocultada
+        if len(tbl) > 1 and 'RAJ2000' in tbl.colnames and 'DEJ2000' in tbl.colnames:
+            from astropy.coordinates import SkyCoord
+            coords = SkyCoord(tbl['RAJ2000'], tbl['DEJ2000'], unit=(u.deg, u.deg))
+            idx = int(np.argmin(coords.separation(star.coord).arcsec))
+        else:
+            idx = 0
+        out = {}
+        for key, col in [('J', 'Jmag'), ('H', 'Hmag'), ('K', 'Kmag')]:
+            if col in tbl.colnames and _is_valid_mag(tbl[col][idx]):
+                out[key] = _to_float(tbl[col][idx])
+        return out
+    except Exception:
+        return {}
+
+
+def _estimate_stellar_diameter(star, obj_dist_au, body_prose_name, star_mags=None, query_2mass=True, fallback_d_star_km=0.0):
+    """
+    Estima o diâmetro angular (mas), diâmetro linear projetado (km) e raio projetado (km)
+    da estrela ocultada de forma totalmente independente do catálogo NOMAD.
+
+    Hierarquia de cálculo:
+      1. Magnitudes diretas V e K (ou B e K) já presentes em `star_mags` / `star.mag` -> Kervella et al. (2004).
+      2. Magnitudes Gaia DR3 (G, G_BP, G_RP) em `star.meta_catalogue` -> V via Riello et al. (2021)
+         + K_s via 2MASS (II/246/out, se disponível) -> Kervella et al. (2004).
+      3. Fallback 100% offline/Gaia DR3: G, G_BP, G_RP -> V e K_s via Riello et al. (2021)
+         -> Kervella et al. (2004).
+      4. Diâmetro definido pelo usuário (`star.diameter_user`) ou diâmetro direto Gaia (`star.diameter_gaia`).
+    """
+    mags_combined = {}
+    if hasattr(star, 'mag') and isinstance(star.mag, dict):
+        for k, v in star.mag.items():
+            if _is_valid_mag(v):
+                mags_combined[k] = _to_float(v)
+    if star_mags and isinstance(star_mags, dict):
+        for k, v in star_mags.items():
+            if _is_valid_mag(v):
+                mags_combined[k] = _to_float(v)
+
+    meta = getattr(star, 'meta_catalogue', None) or {}
+
+    def _get_meta_mag(*keys):
+        for k in keys:
+            if k in mags_combined and _is_valid_mag(mags_combined[k]):
+                return mags_combined[k]
+            if k in meta and _is_valid_mag(meta[k]):
+                return _to_float(meta[k])
+        return None
+
+    g_mag = _get_meta_mag('G', 'Gmag', 'phot_g_mean_mag')
+    bp_mag = _get_meta_mag('BP', 'G_BP', 'BPmag', 'phot_bp_mean_mag')
+    rp_mag = _get_meta_mag('RP', 'G_RP', 'RPmag', 'phot_rp_mean_mag')
+    bp_rp = None
+    if bp_mag is not None and rp_mag is not None:
+        bp_rp = float(bp_mag - rp_mag)
+    else:
+        bp_rp = _get_meta_mag('BP-RP', 'bp_rp')
+
+    v_direct = mags_combined.get('V') if _is_valid_mag(mags_combined.get('V')) else None
+    b_direct = mags_combined.get('B') if _is_valid_mag(mags_combined.get('B')) else None
+    k_direct = mags_combined.get('K') if _is_valid_mag(mags_combined.get('K')) else None
+
+    extra_mags = {}
+    if bp_mag is not None:
+        extra_mags['BP'] = bp_mag
+    if rp_mag is not None:
+        extra_mags['RP'] = rp_mag
+
+    theta_mas = None
+    method = 'none'
+    table_source_label = "Kervella et al. 2004"
+    prose_prefix = ""
+
+    # 1. Magnitudes diretas V e K (ou B e K)
+    if v_direct is not None and k_direct is not None:
+        theta_mas = _kervella2004_theta_mas(v_direct, k_direct, band='V')
+        method = 'kervella_VK_direct'
+        table_source_label = "Kervella et al. 2004"
+        prose_prefix = (
+            f"Based on the stellar magnitudes ($V = {v_direct:.3f}$ and $K = {k_direct:.3f}$), "
+            f"the limb-darkened stellar angular diameter was estimated from the $(V - K)$ "
+            f"surface-brightness relation of Kervella et al. (2004)"
+        )
+    elif b_direct is not None and k_direct is not None:
+        theta_mas = _kervella2004_theta_mas(b_direct, k_direct, band='B')
+        method = 'kervella_BK_direct'
+        table_source_label = "Kervella et al. 2004"
+        prose_prefix = (
+            f"Based on the stellar magnitudes ($B = {b_direct:.3f}$ and $K = {k_direct:.3f}$), "
+            f"the limb-darkened stellar angular diameter was estimated from the $(B - K)$ "
+            f"surface-brightness relation of Kervella et al. (2004)"
+        )
+    # 2 & 3. Independente do NOMAD: Gaia DR3 (G, G_BP, G_RP) -> V (Riello et al. 2021) + K_s (2MASS ou Riello et al. 2021)
+    elif g_mag is not None and bp_rp is not None:
+        v_est = v_direct if v_direct is not None else _gaia_to_V_riello2021(g_mag, bp_rp)
+        extra_mags['V_est'] = v_est
+
+        k_2mass = k_direct
+        k_from_2mass = False
+        if k_2mass is None and query_2mass:
+            tm = _query_2mass_mags(star)
+            for bk in ('J', 'H', 'K'):
+                if bk in tm:
+                    extra_mags[bk] = tm[bk]
+            if 'K' in tm:
+                k_2mass = tm['K']
+                k_from_2mass = True
+
+        if bp_mag is not None and rp_mag is not None:
+            gaia_mags_desc = (
+                f"$G = {g_mag:.3f}$, $G_{{\\text{{BP}}}} = {bp_mag:.3f}$, and $G_{{\\text{{RP}}}} = {rp_mag:.3f}$, "
+                f"yielding $G_{{\\text{{BP}}}} - G_{{\\text{{RP}}}} = {bp_rp:.3f}$"
+            )
+        else:
+            gaia_mags_desc = f"$G = {g_mag:.3f}$ and $G_{{\\text{{BP}}}} - G_{{\\text{{RP}}}} = {bp_rp:.3f}$"
+
+        if k_2mass is not None:
+            theta_mas = _kervella2004_theta_mas(v_est, k_2mass, band='V')
+            method = 'kervella_VK_gaia_2mass'
+            table_source_label = "Gaia DR3 + 2MASS; Kervella et al. 2004"
+            k_source_desc = "2MASS magnitude" if k_from_2mass else "catalogued magnitude"
+            prose_prefix = (
+                f"Based on the Gaia DR3 magnitudes ({gaia_mags_desc}), the Johnson $V$ magnitude was derived as "
+                f"$V = {v_est:.3f}$ using the photometric transformation of Riello et al. (2021), and combined with "
+                f"the {k_source_desc} $K_s = {k_2mass:.3f}$. From these values, the limb-darkened stellar angular "
+                f"diameter was estimated via the $(V - K)$ surface-brightness relation of Kervella et al. (2004)"
+            )
+        else:
+            ks_est = _gaia_to_Ks_riello2021(g_mag, bp_rp)
+            extra_mags['Ks_est'] = ks_est
+            theta_mas = _kervella2004_theta_mas(v_est, ks_est, band='V')
+            method = 'kervella_VK_gaia_only'
+            table_source_label = "Gaia DR3; Kervella et al. 2004"
+            prose_prefix = (
+                f"Based on the Gaia DR3 magnitudes ({gaia_mags_desc}), the Johnson $V$ and 2MASS $K_s$ magnitudes "
+                f"were derived as $V = {v_est:.3f}$ and $K_s = {ks_est:.3f}$ using the photometric transformations "
+                f"of Riello et al. (2021). From these values, the limb-darkened stellar angular diameter was "
+                f"estimated via the $(V - K)$ surface-brightness relation of Kervella et al. (2004)"
+            )
+    # 4. Fallbacks do próprio objeto Star (diâmetro definido pelo usuário ou Gaia direto)
+    elif hasattr(star, 'diameter_user') and star.diameter_user is not None:
+        theta_mas = _to_float(star.diameter_user.to(u.mas) if hasattr(star.diameter_user, 'to') else star.diameter_user)
+        method = 'user'
+        table_source_label = "User-defined"
+        prose_prefix = "The limb-darkened stellar angular diameter was adopted from the user-defined value"
+    elif getattr(star, 'diameter_gaia', None) is not None:
+        theta_mas = _to_float(star.diameter_gaia.to(u.mas) if hasattr(star.diameter_gaia, 'to') else star.diameter_gaia)
+        method = 'gaia_direct'
+        table_source_label = "Gaia radius & parallax"
+        prose_prefix = "The stellar angular diameter was computed directly from the Gaia stellar radius and parallax"
+
+    # Conversão de diâmetro angular (mas) para diâmetro e raio linear projetados (km) na distância do corpo
+    d_star_km = fallback_d_star_km
+    if theta_mas is not None and np.isfinite(theta_mas) and obj_dist_au is not None and np.isfinite(obj_dist_au) and obj_dist_au > 0:
+        d_star_km = float(((obj_dist_au * u.au) * np.tan((theta_mas * u.mas).to(u.rad))).to(u.km).value)
+    r_star_km = 0.5 * d_star_km if (d_star_km is not None and np.isfinite(d_star_km)) else None
+
+    body_esc = _latex_escape(body_prose_name)
+    if theta_mas is not None and np.isfinite(theta_mas):
+        table_str = f"{theta_mas:.4f} mas / {d_star_km:.2f} km ({table_source_label})"
+        prose_en = (
+            f"{prose_prefix} as {theta_mas:.4f} mas, corresponding to a projected linear diameter of "
+            f"{d_star_km:.2f} km (radius of {r_star_km:.2f} km) at the distance of {body_esc} ({obj_dist_au:.2f} au)."
+        )
+    else:
+        table_str = "---"
+        prose_en = (
+            f"The stellar angular diameter could not be estimated from the available photometry; "
+            f"a projected diameter of {d_star_km:.2f} km (radius of {0.5 * d_star_km:.2f} km) was adopted "
+            f"at the distance of {body_esc} ({obj_dist_au:.2f} au)."
+        )
+
+    return {
+        'theta_mas': theta_mas,
+        'd_star_km': d_star_km,
+        'r_star_km': r_star_km,
+        'method': method,
+        'extra_mags': extra_mags,
+        'table_str': table_str,
+        'prose_en': prose_en,
+    }
+
+
 def _compute_radial_velocities(occ):
     """
     Calcula as velocidades radiais de imersão e emersão (km/s) para cada corda,
@@ -242,6 +486,8 @@ def generate_sora_latex_report(
     portal_url=None,
     star_comment=None,
     campaign_comment=None,
+    star_mags=None,
+    query_2mass=True,
 ):
     """
     Gera automaticamente um relatório completo em LaTeX (.tex) e todas as figuras
@@ -256,6 +502,12 @@ def generate_sora_latex_report(
     portal_url : str, opcional
         Atalho genérico para URL do evento (se contiver 'lucky-star' ou 'obspm' associa ao Lucky Star,
         caso contrário associa ao Occultation Portal).
+    star_mags : dict, opcional
+        Dicionário opcional com magnitudes da estrela (ex: {'G': 13.5, 'BP': 14.1, 'RP': 12.8} ou
+        {'V': 13.7, 'K': 11.2}) para cálculo do diâmetro estelar independente do NOMAD.
+    query_2mass : bool, padrão=True
+        Se True e a magnitude K não estiver disponível, tenta consultar o catálogo 2MASS (II/246/out)
+        no VizieR antes de usar o fallback 100% Gaia DR3 (Riello et al. 2021).
     """
     os.makedirs(figures_dir, exist_ok=True)
     observer_metadata = observer_metadata or {}
@@ -353,42 +605,56 @@ def generate_sora_latex_report(
         dec_err_val = dec_err_mas
     star_pos_error_str = f"RA = {ra_err_val:.4f} mas; DEC = {dec_err_val:.4f} mas"
 
-    mags = star.mag
-    line1_bands = [b for b in ['G', 'V', 'R', 'B'] if b in mags]
-    if 'G' in mags and 'R' in mags and 'B' in mags:
-        line1_bands = ['G', 'R', 'B']
-    line2_bands = [b for b in ['J', 'H', 'K'] if b in mags]
-    mag_line1 = "; ".join([f"{b} = {mags[b]:.3f}" for b in line1_bands])
-    mag_line2 = "; ".join([f"{b} = {mags[b]:.3f}" for b in line2_bands])
-
-    # Distância do objeto e diâmetro estelar em mas e km (sempre exibidos juntos!)
+    # Distância do objeto e diâmetro estelar em mas e km (independente do NOMAD!)
+    lc_d_star_km = 0.0
+    obj_dist_au = np.nan
+    if len(all_chords) > 0 and hasattr(all_chords[0][1].lightcurve, 'dist'):
+        obj_dist_au = _to_float(all_chords[0][1].lightcurve.dist, np.nan)
     if len(all_chords) > 0 and hasattr(all_chords[0][1].lightcurve, 'd_star'):
-        d_star_km = _to_float(all_chords[0][1].lightcurve.d_star, 0.0)
-        obj_dist_au = _to_float(all_chords[0][1].lightcurve.dist, 0.0)
-    else:
-        coord_obj = body.ephem.get_position(occ.tca)
-        obj_dist_au = float(coord_obj.distance.to(u.au).value)
+        lc_d_star_km = _to_float(all_chords[0][1].lightcurve.d_star, 0.0)
+    if np.isnan(obj_dist_au) or obj_dist_au <= 0.0:
         try:
-            d_star_km = float(star.apparent_diameter(distance=obj_dist_au, band='V').to(u.km).value)
+            coord_obj = body.ephem.get_position(occ.tca)
+            obj_dist_au = float(coord_obj.distance.to(u.au).value)
         except Exception:
-            d_star_km = 0.0
+            obj_dist_au = 0.0
 
-    kerv = star.kervella()
-    star_diam_mas = None
-    if kerv and 'V' in kerv:
-        star_diam_mas = _to_float(kerv['V'])
-    elif kerv:
-        star_diam_mas = _to_float(list(kerv.values())[0])
+    diam_info = _estimate_stellar_diameter(
+        star=star,
+        obj_dist_au=obj_dist_au,
+        body_prose_name=body_prose_name,
+        star_mags=star_mags,
+        query_2mass=query_2mass,
+        fallback_d_star_km=lc_d_star_km,
+    )
+    star_diam_mas = diam_info['theta_mas']
+    d_star_km = diam_info['d_star_km']
+    star_diam_str = diam_info['table_str']
+    star_diam_prose_en = diam_info['prose_en']
 
-    # Se d_star_km não veio da lightcurve mas temos star_diam_mas e obj_dist_au, convertemos mas -> km
-    if (d_star_km == 0.0 or np.isnan(d_star_km)) and star_diam_mas is not None and not np.isnan(star_diam_mas):
-        # 1 mas na distância D (AU) equivale a D * 149597870.7 * (pi / (180 * 3600 * 1000)) km
-        d_star_km = float(star_diam_mas * obj_dist_au * u.au.to(u.km) * u.mas.to(u.rad))
+    # Magnitudes para a Tabela 1 (inclui Gaia G_BP/G_RP e 2MASS J/H/K se disponíveis quando o NOMAD falhou)
+    mags = dict(star.mag) if hasattr(star, 'mag') and isinstance(star.mag, dict) else {}
+    if star_mags and isinstance(star_mags, dict):
+        mags.update(star_mags)
+    extra_mags = diam_info.get('extra_mags', {})
+    for bk in ('J', 'H', 'K'):
+        if bk not in mags and bk in extra_mags:
+            mags[bk] = extra_mags[bk]
 
-    if star_diam_mas is not None and not np.isnan(star_diam_mas):
-        star_diam_str = f"{star_diam_mas:.4f} mas / {d_star_km:.2f} km (Kervella et al. 2004)"
-    else:
-        star_diam_str = "---"
+    line1_parts = []
+    line1_bands = [b for b in ['G', 'V', 'R', 'B'] if b in mags and _is_valid_mag(mags[b])]
+    if 'G' in mags and 'R' in mags and 'B' in mags and 'V' not in mags:
+        line1_bands = ['G', 'R', 'B']
+    for b in line1_bands:
+        line1_parts.append(f"{b} = {_to_float(mags[b]):.3f}")
+    if 'BP' in extra_mags and 'G' in line1_bands:
+        line1_parts.append(f"$G_{{\\text{{BP}}}}$ = {extra_mags['BP']:.3f}")
+    if 'RP' in extra_mags and 'G' in line1_bands:
+        line1_parts.append(f"$G_{{\\text{{RP}}}}$ = {extra_mags['RP']:.3f}")
+    mag_line1 = "; ".join(line1_parts) if line1_parts else "---"
+
+    line2_bands = [b for b in ['J', 'H', 'K'] if b in mags and _is_valid_mag(mags[b])]
+    mag_line2 = "; ".join([f"{b} = {_to_float(mags[b]):.3f}" for b in line2_bands])
 
     # 4. Parâmetros físicos do Corpo (Tabela 1)
     diam_val = _to_float(getattr(body.diameter, 'value', None))
@@ -472,6 +738,8 @@ def generate_sora_latex_report(
             lam0 = _to_float(getattr(lc, 'lambda_0', 0.700), 0.700)
             dlam = _to_float(getattr(lc, 'delta_lambda', 0.300), 0.300)
             dstar = _to_float(getattr(lc, 'd_star', d_star_km), d_star_km)
+            if (dstar == 0.0 or np.isnan(dstar)) and d_star_km is not None and not np.isnan(d_star_km) and d_star_km > 0.0:
+                dstar = d_star_km
             if star_diam_mas is not None and not np.isnan(star_diam_mas):
                 dstar_both_str = f"{dstar:.2f} km ({star_diam_mas:.4f} mas)"
             else:
@@ -936,13 +1204,10 @@ def generate_sora_latex_report(
     tex_lines.append(r"% =============================================================================")
     tex_lines.append(r"\section{Main body instants determination}")
     tex_lines.append(r"")
-    star_diam_text = f"{star_diam_mas:.4f} mas ({d_star_km:.2f} km)" if star_diam_mas is not None else f"{d_star_km:.2f} km"
     extra_star_sentence = f" {star_comment}" if star_comment else ""
     tex_lines.append(
         f"The light curves were modeled using the expected limb velocity, calculated from a preliminary ellipse fit. "
-        f"The limb-darkened stellar angular diameter was estimated from the surface-brightness relations of "
-        f"Kervella et al. (2004) as {star_diam_text} at the distance of {_latex_escape(body_prose_name)} "
-        f"({obj_dist_au:.2f} au).{extra_star_sentence}"
+        f"{star_diam_prose_en}{extra_star_sentence}"
     )
     if campaign_comment:
         tex_lines.append(r"")
